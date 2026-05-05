@@ -40,8 +40,11 @@ cc_binary {
     srcs: ["hallowctl.cpp"],
 
     shared_libs: [
+        "libbinder",
         "libcutils",   // socket_local_client (via liblmkd_utils)
         "libprocessgroup",
+        "libutils",
+        "packagemanager_aidl-cpp",
     ],
 
     static_libs: [
