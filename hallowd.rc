@@ -1,0 +1,12 @@
+on post-fs-data
+    mkdir /data/misc/hallowd 0750 system system
+    mkdir /data/misc/hallowd/dump 0750 system system
+
+service hallowd /system/bin/hallowd
+    class late_start
+    user root
+    group system readproc
+    socket hallowd seqpacket 0660 system system
+
+on property:sys.boot_completed=1
+    start hallowd

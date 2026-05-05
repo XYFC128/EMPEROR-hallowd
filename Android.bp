@@ -1,0 +1,56 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_headers {
+    name: "hallowd_protocol_headers",
+    export_include_dirs: ["include"],
+    vendor_available: false,
+}
+
+cc_binary {
+    name: "hallowd",
+
+    srcs: ["main.cpp"],
+
+    shared_libs: [
+        "libandroid",     // AActivityManager_ProcessObserver
+        "libbinder_ndk",  // binder_status.h
+        "libbase",        // android::base::unique_fd
+        "libcutils",      // android_get_control_socket
+        "liblog",         // ALOGI/ALOGE
+    ],
+
+    header_libs: [
+        "hallowd_protocol_headers",
+    ],
+
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+    ],
+
+    init_rc: ["hallowd.rc"],
+}
+
+cc_binary {
+    name: "hallowctl",
+
+    srcs: ["hallowctl.cpp"],
+
+    shared_libs: [
+        "libcutils",   // socket_local_client (via liblmkd_utils)
+        "libprocessgroup",
+    ],
+
+    static_libs: [
+        "liblmkd_utils",
+    ],
+
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+    ],
+}
