@@ -19,6 +19,7 @@ cc_binary {
         "libbase",        // android::base::unique_fd
         "libcutils",      // android_get_control_socket
         "liblog",         // ALOGI/ALOGE
+        "libprocessgroup",
     ],
 
     header_libs: [

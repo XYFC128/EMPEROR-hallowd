@@ -11,6 +11,8 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <log/log.h>
+#include <processgroup/processgroup.h>
+#include <processgroup/sched_policy.h>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
@@ -56,6 +58,12 @@ static int g_lmkd_client = -1;
 // Processes that have been hallowed and are awaiting restore on app-switch.
 static std::unordered_map<pid_t, uid_t> g_hallowed_procs;
 
+struct VictimBoostState {
+    SchedPolicy original_policy = SP_DEFAULT;
+    bool original_policy_valid = false;
+    bool boosted = false;
+};
+
 struct HallowJob {
     pid_t pid;
     uid_t uid;
@@ -71,6 +79,7 @@ struct HallowJob {
     bool output_eof;
     bool child_exited;
     int status;
+    VictimBoostState boost;
 };
 
 // In-flight background hallow CLI jobs keyed by their output pipe fd.
@@ -138,6 +147,51 @@ static bool read_proc_rss_pages(pid_t pid, long* rss_pages) {
 
     *rss_pages = resident_pages;
     return true;
+}
+
+static VictimBoostState boost_victim_for_hallow(pid_t pid, uid_t uid) {
+    VictimBoostState state{};
+
+    SchedPolicy policy;
+    if (get_sched_policy(pid, &policy) != 0) {
+        ALOGW("failed to read sched policy for pid %d before hallow boost: %s",
+              pid, strerror(errno));
+        return state;
+    }
+
+    state.original_policy = policy;
+    state.original_policy_valid = true;
+
+    state.boosted = true;
+    if (!SetProcessProfiles(uid, pid, {"CPUSET_SP_FOREGROUND", "SCHED_SP_FOREGROUND"})) {
+        ALOGW("failed to boost pid %d to foreground for hallow", pid);
+        return state;
+    }
+
+    ALOGI("boosted pid %d from sched policy %s for hallow",
+          pid, get_sched_policy_name(policy));
+    return state;
+}
+
+static void restore_victim_after_hallow(pid_t pid, uid_t uid, const VictimBoostState& state) {
+    if (!state.boosted || !state.original_policy_valid) return;
+
+    const char* cpuset_profile = get_cpuset_policy_profile_name(state.original_policy);
+    const char* sched_profile = get_sched_policy_profile_name(state.original_policy);
+    if (cpuset_profile == nullptr || sched_profile == nullptr) {
+        ALOGW("cannot restore pid %d after hallow: invalid sched policy %d",
+              pid, static_cast<int>(state.original_policy));
+        return;
+    }
+
+    if (!SetProcessProfiles(uid, pid, {cpuset_profile, sched_profile})) {
+        ALOGW("failed to restore pid %d after hallow to sched policy %s",
+              pid, get_sched_policy_name(state.original_policy));
+        return;
+    }
+
+    ALOGI("restored pid %d to sched policy %s after hallow",
+          pid, get_sched_policy_name(state.original_policy));
 }
 
 static bool drain_fd_to_string(int fd, std::string* output, bool* eof) {
@@ -284,6 +338,8 @@ static void finish_hallow_job(int epfd, int output_fd, bool success) {
     epoll_ctl(epfd, EPOLL_CTL_DEL, output_fd, nullptr);
     close(output_fd);
 
+    restore_victim_after_hallow(job.pid, job.uid, job.boost);
+
     if (!success) {
         ALOGW("hallow failed for pid=%d, reporting failure to lmkd", job.pid);
         notify_lmkd_hallow_failure(job.client_fd, job.req);
@@ -417,9 +473,12 @@ static bool start_hallow_job(int epfd, int client_fd, const HallowMsg& req) {
         return false;
     }
 
+    VictimBoostState boost = boost_victim_for_hallow(pid, uid);
+
     pid_t child = fork();
     if (child < 0) {
         ALOGE("fork for hallow cli failed: %s", strerror(errno));
+        restore_victim_after_hallow(pid, uid, boost);
         close(output_pipe[0]);
         close(output_pipe[1]);
         rmdir(ddir.c_str());
@@ -447,6 +506,7 @@ static bool start_hallow_job(int epfd, int client_fd, const HallowMsg& req) {
         kill(child, SIGKILL);
         int status;
         TEMP_FAILURE_RETRY(waitpid(child, &status, 0));
+        restore_victim_after_hallow(pid, uid, boost);
         close(output_pipe[0]);
         rmrf(ddir);
         return false;
@@ -463,6 +523,7 @@ static bool start_hallow_job(int epfd, int client_fd, const HallowMsg& req) {
     job.ddir = std::move(ddir);
     job.rss_before_pages = rss_before_pages;
     job.deadline_ms = now_ms() + HALLOW_CLI_TIMEOUT_MS;
+    job.boost = boost;
     g_hallow_jobs.emplace(output_pipe[0], std::move(job));
     ALOGI("started hallow cli pid=%d child=%d active_jobs=%zu",
           pid, child, g_hallow_jobs.size());
